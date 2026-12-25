@@ -29,6 +29,18 @@ type Call struct {
 	Query   url.Values
 	Header  http.Header
 	Body    any
+	// Incoming is a read-only snapshot shared by calls from one handler.
+	// Only headers explicitly set on the outgoing request are sent.
+	Incoming http.Header
+	Before   []func(http.Header, *Request) error
+}
+
+// Request is the outgoing HTTP request passed to @BeforeRequest functions.
+// Service identifies the logical service even after instance selection.
+// Read the shared inbound http.Header and change only this request's Header.
+type Request struct {
+	*http.Request
+	Service string
 }
 
 // StatusError describes a non-2xx response without exposing its payload.
@@ -92,6 +104,18 @@ func (c Call) Do(ctx context.Context, dst any) error {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 		req.GetBody = nil
+	}
+	if len(c.Before) > 0 {
+		out := &Request{Request: req, Service: c.Service}
+		for _, before := range c.Before {
+			if err := before(c.Incoming, out); err != nil {
+				return fmt.Errorf("cloud: before request for %q: %w", c.Service, err)
+			}
+			if out.Request == nil {
+				return fmt.Errorf("cloud: missing outgoing request for %q", c.Service)
+			}
+		}
+		req = out.Request
 	}
 	res, err := runtime.http.Do(req)
 	if err != nil {
