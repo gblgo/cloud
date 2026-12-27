@@ -10,6 +10,10 @@
 
 # Local audit tests
 *_test.go
+!/client/scope_test.go
+!/client/discovery_test.go
+!/client/cancellation_test.go
+!/client/retry_test.go
 
 # Test binary, built with `go test -c`
 *.test

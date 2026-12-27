@@ -3,7 +3,7 @@
 Declare an interface, annotate each HTTP method and call it through a typed
 variable. The GBL CLI generates the implementation in the application's
 build overlay. The `github.com/gblgo/cloud/client` module registers with
-Boot and uses one shared HTTP transport and one balancer per service.
+Boot and uses one shared HTTP transport and one picker per service.
 
 ## Example
 
@@ -77,6 +77,40 @@ Plain Go commands omit the overlay and leave the variable unset. Run
 integration tests that need generated clients from the main package.
 Subpackage unit tests can assign a fake to their interface variable.
 
+## Discover instances by service name
+
+Keep the interface, variable and method calls unchanged. Import the
+[Nacos adapter](https://github.com/gblgo/cloud-alibaba/tree/main/nacos)
+and enable both components. A consumer that does not publish its own
+endpoint can omit the application name and use the following settings.
+
+```yaml
+gbl:
+  cloud:
+    client:
+      enabled: true
+      timeout: 3s
+      max-stale: 5s
+    nacos:
+      server-addr: 127.0.0.1:8848
+      discovery:
+        enabled: true
+        register: false
+```
+
+Static instance lists take precedence for the service names they cover.
+For other names, the first call opens a subscription shared by concurrent
+callers. Nacos uses its SDK cache and selects a healthy instance on each
+attempt. A retry can select the same endpoint. Explicit static targets keep
+their local round-robin selection. Enable at most one discovery adapter.
+With none enabled, supply static instances.
+The request timeout includes waiting for discovery. Canceling a caller
+does not cancel the shared subscription.
+
+`max-stale` bounds reuse of the previous snapshot from the first observed
+discovery failure. It defaults to zero. An explicit empty update stops
+routing immediately, including while stale data is allowed.
+
 ## Prepare outgoing requests
 
 Change the example's blank import to `"github.com/gblgo/cloud/client"`.
@@ -96,10 +130,11 @@ func beforeRequest(in http.Header, req *client.Request) error {
 }
 ```
 
-- **Read from `in`.** GBL clones the inbound headers once when a participating
-  handler starts. All calls from that handler share the snapshot, even when
-  a goroutine sends its request after the handler returns. Treat the map
-  and its value slices as read-only. Writing to them can cause a data race.
+- **Read from `in`.** In applications with hooks, GBL clones inbound headers
+  once per matched request before the middleware chain. All calls on the
+  request goroutine share that snapshot, including interface dispatch,
+  stored functions and calls through dependencies. Treat the map and its
+  value slices as read-only. Writing to them can cause a data race.
 - **Write to `req.Header`.** Each outbound request has its own headers.
   The hook receives the selected instance's HTTP request with any explicit
   headers and JSON content type already set. Use `req.Service` for the logical
@@ -114,11 +149,34 @@ func beforeRequest(in http.Header, req *client.Request) error {
   `in == nil`. Reading `in.Get(key)` returns an empty string. Optional
   `context.Context` parameters control deadlines and cancellation separately.
 
-Use matching GBL, CLI and client versions. The CLI carries the snapshot
-through directly resolved functions and concrete methods in active Go files
-under the application directory, including helpers outside `@Scan`.
-Dynamic dispatch, stored function values and calls through external code
-may break this association. The build overlay leaves source files unchanged.
+Use matching GBL, CLI and client versions. The CLI leaves the global client
+and business function signatures intact. In active, same-module Go files
+under the application directory, including helpers outside `@Scan`, the
+build overlay handles native `go` statements and direct calls to
+`sync.WaitGroup.Go`, `time.AfterFunc` and `context.AfterFunc`. The child can
+use the snapshot after the handler returns. Long-running tasks keep the
+snapshot alive. With the OpenTelemetry adapter, a detached trace parent
+also travels with the task. Capturing a task drops the live context and
+its cancellation signal.
+
+The CLI captures the submitting request for `pool.Submit(task)`, function
+queues and direct calls to `ants.Submit` and `errgroup.Group.Go/TryGo`.
+It recognizes tasks of type `func()` or `func() error`. A background
+submission has no request headers. For custom pools, mark a local
+submission function with `@Async` and a dedicated long-lived consumer with
+`@Worker` when automatic detection does not cover its loop. See the
+[CLI worker pool rules](https://github.com/gblgo/cli#worker-pools).
+
+An ID sent through a channel or an arbitrary goroutine created inside a
+dependency has no implicit handoff. For other callbacks use
+`requestscope.Wrap(task)` or `requestscope.WrapErr(task)` from
+`github.com/gblgo/gbl/requestscope`. An explicit non-nil `Call.Incoming`
+overrides automatic lookup for callers constructing a `Call` directly.
+
+On amd64 and arm64 the standard Go compiler path uses a small assembly
+routine to identify the current goroutine. This relies on Go runtime
+internals and needs verification with new toolchains. Other architectures
+and `-tags=purego` use a slower fallback that parses `runtime.Stack`.
 
 ## Binding rules
 
@@ -130,11 +188,11 @@ may break this association. The build overlay leaves source files unchanged.
 - A method can take a named `context.Context` as its first parameter.
   The CLI detects it by type, including aliased imports. Each method chooses
   its own signature and returns `error` or `(T, error)`.
-- With `users.GetUser(id)` the CLI supplies `context.Background()`. The
-  configured client timeout still applies. Caller cancellation and deadlines
-  do not propagate. With `users.CreateUser(c.Context(), user)` a disconnect
-  cancels the outgoing request and an earlier caller deadline wins. The
-  context stays local and never enters the request payload.
+- On the handler goroutine, `users.GetUser(id)` inherits the active request
+  context, including any deadline derived with `c.WithContext(ctx)`.
+  A leading context argument takes precedence. Outside the request,
+  detached tasks use a background context unless explicitly supplied one.
+  The configured client timeout applies in every case.
 - Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head` or `@Options`.
   Each whole `{name}` segment matches a parameter by name. Use built-in
   strings, booleans or numbers. Values are URL-encoded once. Empty segments,
@@ -154,23 +212,37 @@ may break this association. The build overlay leaves source files unchanged.
   `*client.StatusError` with the service name and status code.
 - An omitted or disabled component creates no clients. Calls outside its
   lifetime return an error. The timeout defaults to 10 seconds and must be
-  positive. This version uses static HTTP or HTTPS instances. The client
-  does not follow redirects or implement application-level retries.
+  positive. The client does not follow redirects.
+
+## Call policy
+
+The default is one attempt. To opt in, set the following under the client.
+
+```yaml
+gbl:
+  cloud:
+    client:
+      retry:
+        max-attempts: 2
+        backoff: 50ms
+```
+
+The cap is 1 to 5 attempts including the first. Discovery, retries and
+backoff share one timeout. Cancellation interrupts backoff. Only bodyless
+GET, HEAD and OPTIONS requests can retry after a transport failure or
+HTTP 502, 503 or 504 without Retry-After. Each attempt selects an instance
+and runs request hooks again. POST and decoding failures are never retried.
+With Sentinel enabled, an open circuit returns an error matching
+`errors.Is(err, client.ErrCircuitOpen)` before any network call.
 
 ## Local development before release
 
-Use the CLI built from the matching source checkout. For an application in
-a sibling directory of `cli`, `cloud` and `gbl`, run the following in the
-application directory after `go mod init` and saving the example.
+Build the CLI from the matching source checkout. Ensure `go env GOWORK`
+points to the shared development workspace. Include the application with
+`go work use ./path/to/app` from the workspace root. Keep local paths out of
+application and library manifests.
 
-```sh
-go mod edit -replace github.com/gblgo/gbl=../gbl
-go mod edit -replace github.com/gblgo/gbl/boot=../gbl/boot
-go mod edit -replace github.com/gblgo/cloud=../cloud
-go mod edit -replace github.com/gblgo/cloud/client=../cloud/client
-go mod tidy
-```
-
-These replacements belong to the application's main module while the
-matching tags are pending. A dependency's own local replacements do not
-propagate to the application.
+Client and Cloud are separate Go modules. Use `client/vX.Y.Z` tags for this
+module. When the pinned versions are available, disable workspace mode and
+run `go mod tidy`, `go mod verify`, `gbl test ./...` and `gbl build .` in
+the application. Review its go.mod and go.sum before committing.
