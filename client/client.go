@@ -29,27 +29,60 @@ func init() {
 var active atomic.Pointer[runtimeClient]
 
 type runtimeClient struct {
+	retry    retryPolicy
 	http     *http.Client
-	services map[string]*loadbalance.Balancer
+	services map[string]Picker
+	dynamic  *provider
+	maxStale time.Duration
+}
+
+type retryPolicy struct {
+	MaxAttempts int `yaml:"max-attempts"`
+	Backoff     time.Duration
 }
 
 func configure(cfg boot.Config) (boot.Component, error) {
 	opts := struct {
+		Retry     retryPolicy
 		Timeout   time.Duration
 		Instances []metadata.Instance
-	}{Timeout: 10 * time.Second}
+		MaxStale  time.Duration `yaml:"max-stale"`
+	}{Timeout: 10 * time.Second, Retry: retryPolicy{MaxAttempts: 1, Backoff: 50 * time.Millisecond}}
 	if err := cfg.Bind("", &opts); err != nil {
 		return boot.Component{}, err
 	}
-	return newComponent(opts.Timeout, opts.Instances)
+	var selected *provider
+	for _, p := range providers {
+		var enabled bool
+		if err := cfg.Bind(p.name+".enabled", &enabled); err != nil {
+			return boot.Component{}, err
+		}
+		if enabled {
+			if selected != nil {
+				return boot.Component{}, fmt.Errorf("cloud: conflicting discovery providers %s and %s", selected.name, p.name)
+			}
+			selected = p
+		}
+	}
+	return configuredComponent(opts.Timeout, opts.Instances, selected, opts.MaxStale, opts.Retry)
 }
 
-func newComponent(timeout time.Duration, instances []metadata.Instance) (boot.Component, error) {
+func newComponent(timeout time.Duration, instances []metadata.Instance, selected *provider, maxStale time.Duration) (boot.Component, error) {
+	return configuredComponent(timeout, instances, selected, maxStale, retryPolicy{MaxAttempts: 1})
+}
+
+func configuredComponent(timeout time.Duration, instances []metadata.Instance, selected *provider, maxStale time.Duration, retry retryPolicy) (boot.Component, error) {
+	if retry.MaxAttempts < 1 || retry.MaxAttempts > 5 || retry.Backoff < 0 {
+		return boot.Component{}, errors.New("gbl.cloud.client.retry requires max-attempts 1..5 and nonnegative backoff")
+	}
 	if timeout <= 0 {
 		return boot.Component{}, errors.New("gbl.cloud.client.timeout must be positive")
 	}
-	if len(instances) == 0 {
-		return boot.Component{}, errors.New("gbl.cloud.client.instances is empty")
+	if maxStale < 0 {
+		return boot.Component{}, errors.New("gbl.cloud.client.max-stale must be nonnegative")
+	}
+	if len(instances) == 0 && selected == nil {
+		return boot.Component{}, errors.New("gbl.cloud.client.instances is empty and no discovery provider is enabled")
 	}
 	for _, item := range instances {
 		if item.Scheme != "" && item.Scheme != "http" && item.Scheme != "https" {
@@ -60,8 +93,9 @@ func newComponent(timeout time.Duration, instances []metadata.Instance) (boot.Co
 	if err != nil {
 		return boot.Component{}, err
 	}
-	c := &runtimeClient{services: make(map[string]*loadbalance.Balancer)}
+	c := &runtimeClient{retry: retry, services: make(map[string]Picker), dynamic: selected, maxStale: maxStale}
 	return boot.Component{
+		RequestContext: true,
 		Start: func(ctx context.Context) error {
 			c.http = &http.Client{
 				Timeout: timeout,
