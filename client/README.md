@@ -22,7 +22,7 @@ import (
 )
 
 type User struct {
-    ID   int64  `json:"id"`
+    Id   int64  `json:"id"`
     Name string `json:"name"`
 }
 
@@ -167,7 +167,7 @@ submission function with `@Async` and a dedicated long-lived consumer with
 `@Worker` when automatic detection does not cover its loop. See the
 [CLI worker pool rules](https://github.com/gblgo/cli#worker-pools).
 
-An ID sent through a channel or an arbitrary goroutine created inside a
+An identifier sent through a channel or an arbitrary goroutine created inside a
 dependency has no implicit handoff. For other callbacks use
 `requestscope.Wrap(task)` or `requestscope.WrapErr(task)` from
 `github.com/gblgo/gbl/requestscope`. An explicit non-nil `Call.Incoming`

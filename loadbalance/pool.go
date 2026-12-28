@@ -77,7 +77,7 @@ func (p *pool) resume(old *pool) {
 	for i, item := range p.items {
 		prev := old.items[i]
 		if prev.Address != item.Address || prev.Port != item.Port || prev.Scheme != item.Scheme ||
-			prev.ID != item.ID || weight(prev) != weight(item) {
+			prev.Id != item.Id || weight(prev) != weight(item) {
 			return
 		}
 	}

@@ -18,7 +18,7 @@ import (
 // Instance is one advertised endpoint of a named service.
 // The adapter owns registry-specific identifiers, namespaces and groups.
 type Instance struct {
-	ID        string // Optional identifier assigned by the provider.
+	Id        string // Optional identifier assigned by the provider.
 	Name      string // Logical service name, matched exactly.
 	Address   string // Hostname or bare IP address, without a port or brackets.
 	Port      int    // Actual advertised port, including when the listener used port 0.
