@@ -151,7 +151,7 @@ func beforeRequest(in http.Header, req *client.Request) error {
 
 Use matching GBL, CLI and client versions. The CLI leaves the global client
 and business function signatures intact. In active, same-module Go files
-under the application directory, including helpers outside `@Scan`, the
+under the application directory, including helpers without routes, the
 build overlay handles native `go` statements and direct calls to
 `sync.WaitGroup.Go`, `time.AfterFunc` and `context.AfterFunc`. The child can
 use the snapshot after the handler returns. Long-running tasks keep the
@@ -182,8 +182,9 @@ and `-tags=purego` use a slower fallback that parses `runtime.Stack`.
 
 - Place `@Client("service-name")` above a non-generic interface. Declare one
   uninitialized package variable of its type in the same file. Export the
-  variable, methods and referenced types in subpackages. Include the file
-  in `@Scan` if discovery is restricted. A server `@Group` prefix applies
+  variable, methods and referenced types in subpackages. The CLI discovers
+  clients in the entry package and its importable non-main subpackages
+  in the same module. A server `@Group` prefix applies
   only to local routes.
 - A method can take a named `context.Context` as its first parameter.
   The CLI detects it by type, including aliased imports. Each method chooses
