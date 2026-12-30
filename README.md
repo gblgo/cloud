@@ -12,6 +12,12 @@ keep their existing `gbl.Run()` entry point.
 | [discovery](./discovery/discovery.go) | `Watcher` | Receive full snapshots and close one subscription |
 | [loadbalance](./loadbalance/balancer.go) | `Balancer` | Maintain one service's local snapshot and select healthy endpoints |
 
+## Module versions · 模块版本
+
+Cloud and Client target `v0.2.0`. Publish Cloud first, then publish `client/v0.2.0` after Boot is available. See the [module tags](https://github.com/gblgo/examples/tree/main/microservices#planned-module-tags).
+
+Cloud 和 Client 计划发布 `v0.2.0`。先发布 Cloud 根模块，待 Boot 也发布后再发布 `client/v0.2.0`。发布前请使用[本地工作区](https://github.com/gblgo/examples/tree/main/microservices#run-from-sibling-checkouts)。
+
 ## Calling a service from GBL
 
 Use the optional [client module](./client/README.md) for `@Client` interfaces.
