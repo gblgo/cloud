@@ -150,5 +150,6 @@ must call `Close` to release the subscription and unblock a waiting reader.
 
 ## Development
 
-Use Go 1.27 or later. Run `go test ./...` and `go vet ./...` from this directory
-with `GOWORK=off` to check the module in isolation.
+Use Go 1.27 or later. Set `GOWORK=off` and run `go vet ./...` from this
+directory to check the module in isolation. Run `go test ./...` if you have
+the local test files.
