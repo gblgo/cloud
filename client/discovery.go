@@ -70,11 +70,7 @@ func RegisterPicker(name string, configure func(boot.Config) (OpenPicker, boot.C
 			return nil
 		}
 		component.Close = func(ctx context.Context) error {
-			err := p.close()
-			if closeSource != nil {
-				err = errors.Join(err, closeSource(ctx))
-			}
-			return err
+			return p.shutdown(ctx, closeSource)
 		}
 		return component, nil
 	})
@@ -131,16 +127,60 @@ func (p *provider) picker(ctx context.Context, name string, maxStale time.Durati
 }
 
 func (p *provider) subscribe(ctx context.Context, open OpenPicker, name string, maxStale time.Duration, s *subscription) {
+	completed := false
+	defer func() {
+		if !completed {
+			_ = recover()
+			s.err = errors.New("cloud: discovery provider panicked opening a picker")
+		}
+		if s.err != nil {
+			p.mu.Lock()
+			if p.services[name] == s {
+				delete(p.services, name)
+			}
+			p.mu.Unlock()
+		}
+		close(s.ready)
+	}()
 	s.picker, s.err = open(ctx, name, maxStale)
 	if s.err == nil && s.picker == nil {
 		s.err = errors.New("cloud: discovery provider returned no picker")
 	}
-	if s.err != nil {
-		p.mu.Lock()
-		delete(p.services, name)
-		p.mu.Unlock()
+	completed = true
+}
+
+// An opener can be inside a synchronous SDK call. The owner must outlive
+// the final picker, even when the caller's shutdown budget expires.
+func (p *provider) shutdown(ctx context.Context, closeSource func(context.Context) error) error {
+	done := make(chan error, 1)
+	go func() {
+		err := p.close()
+		if closeSource != nil {
+			err = errors.Join(err, closeDiscovery(func() error { return closeSource(ctx) }))
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	close(s.ready)
+}
+
+// Cleanup runs outside Boot's panic boundary. Isolate each adapter so a
+// single failure cannot skip the remaining pickers or the source.
+func closeDiscovery(fn func() error) (err error) {
+	completed := false
+	defer func() {
+		if !completed {
+			_ = recover()
+			err = errors.New("cloud: discovery cleanup panicked")
+		}
+	}()
+	err = fn()
+	completed = true
+	return err
 }
 
 func (p *provider) close() error {
@@ -156,7 +196,7 @@ func (p *provider) close() error {
 	for _, s := range services {
 		<-s.ready
 		if s.err == nil {
-			err = errors.Join(err, s.picker.Close())
+			err = errors.Join(err, closeDiscovery(s.picker.Close))
 		}
 	}
 	return err
