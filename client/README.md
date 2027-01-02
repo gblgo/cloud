@@ -196,7 +196,9 @@ and `-tags=purego` use a slower fallback that parses `runtime.Stack`.
   The configured client timeout applies in every case.
 - Use `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head` or `@Options`.
   Each whole `{name}` segment matches a parameter by name. Use built-in
-  strings, booleans or numbers. Values are URL-encoded once. Empty segments,
+  strings, booleans, numbers or `time.Time`. Generated clients encode path
+  and query timestamps with `time.RFC3339Nano`, preserving fractional seconds
+  and the zone offset. Values are URL-encoded once. Empty segments,
   dot segments, slashes and backslashes in parameter values are rejected.
 - A `net/http.Header` parameter supplies explicit headers. A `net/url.Values`
   parameter supplies the query, including repeated keys. With POST, PUT or
@@ -214,6 +216,37 @@ and `-tags=purego` use a slower fallback that parses `runtime.Stack`.
 - An omitted or disabled component creates no clients. Calls outside its
   lifetime return an error. The timeout defaults to 10 seconds and must be
   positive. The client does not follow redirects.
+
+### Sending JSON to GBL handlers
+
+The client passes the body to `encoding/json`. Keep matching JSON tags on
+shared DTOs. A field named `Name` without a tag encodes as `"Name"`, while
+the default GBL input key is `"name"`.
+
+A GBL handler with both a path argument and a body argument expects an
+object keyed by the body parameter. Use a matching CLI version and opt in
+on that method only. Other methods still send the original JSON value.
+
+```go
+type User struct {
+    Name string `json:"name"`
+}
+
+// @Client("users")
+type Users interface {
+    // @Post("/users/{id}")
+    // @BodyKey("user")
+    Save(id int, user User) error
+}
+
+var users Users
+```
+
+Calling `users.Save(7, User{Name:"Ada"})` sends
+`{"user":{"name":"Ada"}}` to `/users/7`. Omit `@BodyKey` when the receiving
+endpoint expects the DTO itself. A raw text response can be decoded into
+a defined string type or a pointer to it. JSON payloads and custom decoders
+retain their normal decoding rules.
 
 ## Call policy
 
