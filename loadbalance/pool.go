@@ -98,10 +98,13 @@ func (p *pool) next() metadata.Instance {
 	// Each endpoint accumulates its share. Charge the winner one full
 	// round so a large weight does not produce a long burst of requests.
 	best := 0
-	for i := range p.scores {
-		p.scores[i].current += p.scores[i].weight
-		if p.scores[i].current > p.scores[best].current {
-			best = i
+	p.scores[0].current += p.scores[0].weight
+	high := p.scores[0].current
+	for i := 1; i < len(p.scores); i++ {
+		s := &p.scores[i]
+		s.current += s.weight
+		if s.current > high {
+			best, high = i, s.current
 		}
 	}
 	p.scores[best].current -= p.total

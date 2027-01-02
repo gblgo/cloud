@@ -15,8 +15,41 @@ import (
 	"github.com/gblgo/cloud/metadata"
 )
 
+var errWatcherPanic = errors.New("cloud: discovery adapter panicked")
+
+// Watch, Next and Close run in the caller or our background worker. A
+// panicking adapter must not strand its subscription or kill that worker.
+// Check completion explicitly for GODEBUG=panicnil=1.
+func watchCall(stage string, fn func() error) (err error) {
+	completed := false
+	defer func() {
+		if !completed {
+			_ = recover()
+			err = fmt.Errorf("%w during %s", errWatcherPanic, stage)
+		}
+	}()
+	err = fn()
+	completed = true
+	return err
+}
+
+func nextSnapshot(ctx context.Context, w discovery.Watcher) ([]metadata.Instance, error) {
+	var items []metadata.Instance
+	err := watchCall("Next", func() error {
+		var err error
+		items, err = w.Next(ctx)
+		return err
+	})
+	return items, err
+}
+
 func subscribe(ctx context.Context, source discovery.Discovery, name string) (discovery.Watcher, error) {
-	w, err := source.Watch(ctx, name)
+	var w discovery.Watcher
+	err := watchCall("Watch", func() error {
+		var err error
+		w, err = source.Watch(ctx, name)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("cloud: watch %q: %w", name, err)
 	}
@@ -32,7 +65,7 @@ func (b *Balancer) follow(ctx context.Context, source discovery.Discovery, w dis
 	defer close(b.done)
 	defer func() {
 		if w != nil {
-			b.closeErr = w.Close()
+			b.closeErr = watchCall("Close", w.Close)
 		}
 	}()
 
@@ -44,7 +77,7 @@ func (b *Balancer) follow(ctx context.Context, source discovery.Discovery, w dis
 		}
 		var items []metadata.Instance
 		if err == nil {
-			items, err = w.Next(ctx)
+			items, err = nextSnapshot(ctx, w)
 		}
 		if ctx.Err() != nil {
 			return
@@ -58,8 +91,10 @@ func (b *Balancer) follow(ctx context.Context, source discovery.Discovery, w dis
 			}
 		} else {
 			b.unavailable(err)
-			if w != nil && errors.Is(err, io.EOF) {
-				if closeErr := w.Close(); closeErr != nil {
+			// A panicking stream has no reliable state left. Use the same
+			// bounded backoff and stale-data policy as an ended stream.
+			if w != nil && (errors.Is(err, io.EOF) || errors.Is(err, errWatcherPanic)) {
+				if closeErr := watchCall("Close", w.Close); closeErr != nil {
 					b.unavailable(errors.Join(err, closeErr))
 				}
 				w = nil

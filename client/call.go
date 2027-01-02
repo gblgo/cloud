@@ -7,6 +7,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,47 +15,52 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/gblgo/cloud/loadbalance"
+	"github.com/gblgo/cloud/metadata"
 	"github.com/gblgo/gbl/boot"
-
 	"github.com/gblgo/gbl/requestscope"
 )
 
 // Call is the wire description emitted for one annotated method. Path holds
 // unescaped segments. Application code calls the annotated interface directly.
 type Call struct {
-	Service string
-	Method  string
-	Route   string // Compiled template, never a concrete URL.
-	Path    []string
-	Query   url.Values
-	Header  http.Header
-	Body    any
+	Service string      // Logical service name used for discovery.
+	Method  string      // Uppercase HTTP verb.
+	Route   string      // Compiled template, never a concrete URL.
+	Path    []string    // Unescaped path segments without the leading slash.
+	Query   url.Values  // Query values, including repeated keys.
+	Header  http.Header // Explicit headers copied for each attempt.
+	Body    any         // JSON value encoded as a whole. Use @BodyKey for an envelope.
 	// Incoming overrides the current read-only snapshot when non-nil.
 	// Only headers explicitly set on the outgoing request are sent.
 	Incoming http.Header
-	Before   []func(http.Header, *Request) error
+	Before   []func(http.Header, *Request) error // Ordered hooks run on a fresh request before each send.
 }
 
 // Request is the outgoing HTTP request passed to @BeforeRequest functions.
 // Service identifies the logical service even after instance selection.
 // Read the shared inbound http.Header and change only this request's Header.
+// The client closes the final request body even if a hook cancels dispatch.
+// A hook replacing a body is responsible for releasing the previous one.
 type Request struct {
 	*http.Request
-	Service string
+	Service string // Logical name before instance selection.
 }
 
 // StatusError describes a non-2xx response without exposing its payload.
 type StatusError struct {
-	Service    string
-	StatusCode int
+	Service    string // Logical service that returned the response.
+	StatusCode int    // HTTP status outside the 2xx range.
 }
 
+// Error reports the service and status without exposing the response body.
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("cloud: %s returned HTTP %d", e.Service, e.StatusCode)
 }
@@ -75,21 +81,27 @@ func (c Call) Do(ctx context.Context, dst any) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, runtime.http.Timeout)
 	defer cancel()
 	x := boot.BeginClient(ctx, c.Service, c.Method, c.Route, requestscope.TraceContext)
+	completed := false
 	if x != nil {
 		ctx = x.Context
 		defer func() {
-			if v := recover(); v != nil {
+			if !completed {
 				x.Panicked = true
-				x.End()
-				panic(v)
 			}
 			x.Err = err
 			x.End()
 		}()
 		if x.Blocked {
+			completed = true
 			return fmt.Errorf("%w: %s", ErrCircuitOpen, c.Service)
 		}
 	}
+	err = c.send(ctx, runtime, x, dst)
+	completed = true
+	return err
+}
+
+func (c Call) send(ctx context.Context, runtime *runtimeClient, x *boot.HTTP, dst any) error {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -122,7 +134,7 @@ func (c Call) attempt(ctx context.Context, runtime *runtimeClient, x *boot.HTTP,
 			return false, fmt.Errorf("cloud: discover %q: %w", c.Service, err)
 		}
 	}
-	item, err := picker.Pick(ctx)
+	item, err := pickEndpoint(ctx, picker)
 	if err != nil {
 		return false, fmt.Errorf("cloud: select %q: %w", c.Service, err)
 	}
@@ -163,21 +175,40 @@ func (c Call) attempt(ctx context.Context, runtime *runtimeClient, x *boot.HTTP,
 		req.Header.Set("Content-Type", "application/json")
 		req.GetBody = nil
 	}
+	dispatched := false
 	if len(c.Before) > 0 {
 		incoming := c.Incoming
 		if incoming == nil {
 			incoming = requestscope.Current()
 		}
 		out := &Request{Request: req, Service: c.Service}
+		// Until Do takes ownership, a hook can supply a streaming body
+		// and then fail, panic or exhaust the caller's deadline.
+		defer func() {
+			if !dispatched && out.Request != nil && out.Body != nil {
+				_ = out.Body.Close()
+			}
+		}()
 		for _, before := range c.Before {
 			if err := before(incoming, out); err != nil {
 				return false, fmt.Errorf("cloud: before request for %q: %w", c.Service, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
 			if out.Request == nil {
 				return false, fmt.Errorf("cloud: missing outgoing request for %q", c.Service)
 			}
 		}
 		req = out.Request
+		// A hook can replace the request. Preserve its context values and
+		// cancellation without losing the caller's overall retry budget.
+		if req.Context().Done() != ctx.Done() {
+			sendCtx, cancel := context.WithCancelCause(req.Context())
+			stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
+			defer func() { stop(); cancel(nil) }()
+			req = req.WithContext(sendCtx)
+		}
 	}
 
 	if x != nil && len(x.Header) > 0 {
@@ -188,6 +219,14 @@ func (c Call) attempt(ctx context.Context, runtime *runtimeClient, x *boot.HTTP,
 			req.Header[k] = slices.Clone(v)
 		}
 	}
+	// Discovery, encoding and hooks may exhaust the budget before dispatch.
+	// Such calls must not consume a half-open probe as a downstream failure.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := req.Context().Err(); err != nil {
+		return false, err
+	}
 	safe := req.Method == c.Method && c.Body == nil && (req.Body == nil || req.Body == http.NoBody) &&
 		(req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions)
 	if x != nil {
@@ -195,6 +234,7 @@ func (c Call) attempt(ctx context.Context, runtime *runtimeClient, x *boot.HTTP,
 		x.Status = 0
 		x.Bytes = 0
 	}
+	dispatched = true
 	res, err := runtime.http.Do(req)
 	if err != nil {
 		var op *net.OpError
@@ -209,6 +249,21 @@ func (c Call) attempt(ctx context.Context, runtime *runtimeClient, x *boot.HTTP,
 	return retry, readResponse(c.Service, res, dst)
 }
 
+// Restrict the optimization to the built-in balancer. A wrapper embedding
+// Balancer may override Pick while inheriting PickEndpoint unchanged.
+func pickEndpoint(ctx context.Context, p Picker) (metadata.Instance, error) {
+	if _, builtin := p.(*loadbalance.Balancer); !builtin {
+		return p.Pick(ctx)
+	}
+	// Keep compiling against older cloud modules without PickEndpoint.
+	if lean, ok := p.(interface {
+		PickEndpoint(context.Context) (metadata.Instance, error)
+	}); ok {
+		return lean.PickEndpoint(ctx)
+	}
+	return p.Pick(ctx)
+}
+
 type countedBody struct {
 	io.ReadCloser
 	exchange *boot.HTTP
@@ -218,6 +273,37 @@ func (b *countedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.exchange.Bytes += n
 	return n, err
+}
+
+// Inspect the entire pointer chain before allocating. User-defined
+// decoders and invalid destinations must fall back to json.Unmarshal.
+func assignRaw(dst any, data []byte) bool {
+	v := reflect.ValueOf(dst)
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+		return false
+	}
+	t := v.Type()
+	for depth := 0; t.Kind() == reflect.Pointer; depth++ {
+		if depth >= 64 || t.Implements(reflect.TypeFor[json.Unmarshaler]()) || t.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			return false
+		}
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.String && (t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8) {
+		return false
+	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		v = v.Elem()
+	}
+	if t.Kind() == reflect.String {
+		v.SetString(string(data))
+	} else {
+		v.SetBytes(data)
+	}
+	return true
 }
 
 const maxResponseBytes = 8 << 20
@@ -247,6 +333,9 @@ func readResponse(service string, res *http.Response, dst any) (err error) {
 	if len(data) == 0 {
 		return nil
 	}
+	if dst == (*[]byte)(nil) || dst == (*string)(nil) {
+		return fmt.Errorf("cloud: nil response destination for %q", service)
+	}
 	switch out := dst.(type) {
 	case *[]byte:
 		*out = data
@@ -257,6 +346,16 @@ func readResponse(service string, res *http.Response, dst any) (err error) {
 			*out = string(data)
 			return nil
 		}
+	}
+	// GBL writes defined strings and byte slices as their underlying wire
+	// types. Keep JSON and user-defined decoding authoritative.
+	media, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
+	media = strings.ToLower(strings.TrimSpace(media))
+	// A missing media type historically used JSON for defined types.
+	// Preserve that convention when the body is valid JSON.
+	if media != "application/json" && !strings.HasSuffix(media, "+json") &&
+		(media != "" || !json.Valid(data)) && assignRaw(dst, data) {
+		return nil
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
 		return fmt.Errorf("cloud: decode response from %q: %w", service, err)

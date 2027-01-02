@@ -18,15 +18,15 @@ import (
 // Instance is one advertised endpoint of a named service.
 // The adapter owns registry-specific identifiers, namespaces and groups.
 type Instance struct {
-	Id        string // Optional identifier assigned by the provider.
-	Name      string // Logical service name, matched exactly.
-	Address   string // Hostname or bare IP address, without a port or brackets.
-	Port      int    // Actual advertised port, including when the listener used port 0.
-	Scheme    string // Optional protocol name, such as http or https.
-	Version   string
-	Weight    float64 // Relative routing weight. Zero leaves the weight unspecified.
-	Unhealthy bool    // Set by the provider to exclude this instance from routing.
-	Metadata  map[string]string
+	Id        string            // Optional identifier assigned by the provider.
+	Name      string            // Logical service name, matched exactly.
+	Address   string            // Hostname or bare IP address, without a port or brackets.
+	Port      int               // Actual advertised port, including when the listener used port 0.
+	Scheme    string            // Optional protocol name, such as http or https.
+	Version   string            // Provider-supplied release identifier, if available.
+	Weight    float64           // Relative routing weight. Zero leaves the weight unspecified.
+	Unhealthy bool              // Set by the provider to exclude this instance from routing.
+	Metadata  map[string]string // Provider attributes. Clone before handing them to another owner.
 }
 
 // Clone returns an independent copy for a registry or discovery snapshot.

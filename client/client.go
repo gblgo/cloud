@@ -97,6 +97,9 @@ func configuredComponent(timeout time.Duration, instances []metadata.Instance, s
 	return boot.Component{
 		RequestContext: true,
 		Start: func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			c.http = &http.Client{
 				Timeout: timeout,
 				Transport: &http.Transport{
@@ -119,7 +122,12 @@ func configuredComponent(timeout time.Duration, instances []metadata.Instance, s
 				}
 				c.services[item.Name] = b
 			}
-			active.Store(c)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !active.CompareAndSwap(nil, c) {
+				return errors.New("cloud: client already started")
+			}
 			return nil
 		},
 		Close: func(context.Context) error {

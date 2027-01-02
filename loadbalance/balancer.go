@@ -63,7 +63,7 @@ func New(ctx context.Context, source discovery.Discovery, name string, maxStale 
 	if err != nil {
 		return nil, err
 	}
-	items, err := w.Next(ctx)
+	items, err := nextSnapshot(ctx, w)
 	var first pool
 	if err == nil {
 		first, err = newPool(name, items)
@@ -72,7 +72,7 @@ func New(ctx context.Context, source discovery.Discovery, name string, maxStale 
 		err = ctx.Err()
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("cloud: initial snapshot for %q: %w", name, err), w.Close())
+		return nil, errors.Join(fmt.Errorf("cloud: initial snapshot for %q: %w", name, err), watchCall("Close", w.Close))
 	}
 
 	lifetime, cancel := context.WithCancel(context.Background())
@@ -87,6 +87,18 @@ func New(ctx context.Context, source discovery.Discovery, name string, maxStale 
 // Pick returns a caller-owned instance without contacting discovery.
 // Equal weights use round robin. Unequal weights use smooth weighted round robin.
 func (b *Balancer) Pick(ctx context.Context) (metadata.Instance, error) {
+	return b.pick(ctx, true)
+}
+
+// PickEndpoint follows the same rotation as Pick but omits the mutable
+// metadata map. HTTP transports only need the endpoint fields.
+func (b *Balancer) PickEndpoint(ctx context.Context) (metadata.Instance, error) {
+	return b.pick(ctx, false)
+}
+
+// The pool owns immutable maps. Clone outside the lock only for callers
+// requesting metadata, and never let a borrowed map escape.
+func (b *Balancer) pick(ctx context.Context, withMetadata bool) (metadata.Instance, error) {
 	b.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		b.mu.Unlock()
@@ -102,7 +114,12 @@ func (b *Balancer) Pick(ctx context.Context) (metadata.Instance, error) {
 	}
 	item := b.pool.next()
 	b.mu.Unlock()
-	return item.Clone(), nil
+	if !withMetadata {
+		item.Metadata = nil
+	} else if item.Metadata != nil {
+		item = item.Clone()
+	}
+	return item, nil
 }
 
 // Status reports the number of selectable instances and the last discovery

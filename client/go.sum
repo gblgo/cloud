@@ -1,2 +1,8 @@
+github.com/gblgo/cloud v0.2.0 h1:revOH7Km8XZM8KzbgunHUD1jMfpbVqpKYpZDdPkSVk0=
+github.com/gblgo/cloud v0.2.0/go.mod h1:7h14rShvEl91RZWAeiiEnvQce7+rnKtGNXNKW2v1Z14=
+github.com/gblgo/gbl v0.2.0 h1:fBDIgzWh+MV0JcezNurtqNApIfGuuQZBuC0pAXS+28E=
+github.com/gblgo/gbl v0.2.0/go.mod h1:4vVXTAFwgSrJ7lMSFqFYipAupew1E4gfYf7lTxZ5gbc=
+github.com/gblgo/gbl/boot v0.2.0 h1:P6G2vtisxOitItd+joChMCVTKO/Xb9gzJjweVWxktO8=
+github.com/gblgo/gbl/boot v0.2.0/go.mod h1:j6XBEqrFUPmsgu0N5mwe4oRcuuTYC7EzT4cRiIXsKxo=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
